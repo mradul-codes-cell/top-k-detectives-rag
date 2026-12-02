@@ -1,0 +1,12 @@
+/data/
+/mwi_dataset/
+/mwi_dataset-main/
+*.db
+*.sqlite
+*.sqlite3
+__pycache__/
+.venv/
+.env
+.env.*
+!/.env.example
+.DS_Store
