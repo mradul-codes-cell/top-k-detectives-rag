@@ -22,6 +22,7 @@ TABLE_TERMS = {
 class Lookup:
     evidence: tuple[Evidence, ...] = ()
     calculation: str = ""
+    exact_answer: str = ""
 
 
 def schema(connection):
@@ -50,6 +51,10 @@ def choose_table(tables, question):
         equivalent = any(token in TABLE_TERMS and words.intersection(TABLE_TERMS[token]) for token in tokens)
         if exact or equivalent:
             score = 2 * len(exact) + int(equivalent)
+            if tokens.intersection({"payout", "transaction"}) and words.intersection(
+                {"paid", "amount", "approved", "settlement", "largest", "total"}
+            ):
+                score += 1
             matches.append((score, table))
     matches.sort(reverse=True)
     if matches and (len(matches) == 1 or matches[0][0] > matches[1][0]):
@@ -98,6 +103,35 @@ def linked_rows(connection, tables, table, row):
             yield target, keys, record
 
 
+def payout_approver(connection, path, tables, question):
+    match = re.fullmatch(
+        r"(?:who|which employee)\s+(?:approved|authorized|authorised)\s+(?:the\s+)?payout\s+(pay-\d+)[?.\s]*",
+        question,
+    )
+    if not match:
+        return None
+    payout_columns = {column for column, _ in tables.get("payouts", [])}
+    employee_columns = {column for column, _ in tables.get("employees", [])}
+    if not {"payout_id", "approved_by"} <= payout_columns or not {"emp_id", "name"} <= employee_columns:
+        return None
+    payout = connection.execute(
+        "SELECT * FROM payouts WHERE payout_id = ?", (match[1].upper(),)
+    ).fetchone()
+    if payout is None or payout["approved_by"] is None:
+        return None
+    employee = connection.execute(
+        "SELECT * FROM employees WHERE emp_id = ?", (payout["approved_by"],)
+    ).fetchone()
+    if employee is None or not employee["name"]:
+        return None
+    evidence = (
+        *sql_evidence(path, "payouts", ("payout_id",), dict(payout)),
+        *sql_evidence(path, "employees", ("emp_id",), dict(employee)),
+    )
+    text = f"{employee['name']} ({employee['emp_id']}) approved payout {payout['payout_id']}."
+    return Lookup(evidence, exact_answer=text)
+
+
 def lookup_evidence(path: Path, question: str, identifiers=(), limit=8):
     if not path.is_file() or limit < 1:
         return Lookup()
@@ -105,6 +139,9 @@ def lookup_evidence(path: Path, question: str, identifiers=(), limit=8):
     with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as connection:
         connection.row_factory = sqlite3.Row
         tables = schema(connection)
+        exact = payout_approver(connection, path, tables, question)
+        if exact is not None:
+            return exact
         table = choose_table(tables, question)
         if table is None:
             return Lookup()
@@ -145,7 +182,7 @@ def lookup_evidence(path: Path, question: str, identifiers=(), limit=8):
         table_sql = quote_identifier(table)
         where = " WHERE " + " AND ".join(filters) if filters else ""
         order = ", ".join(map(quote_identifier, keys))
-        if amount and re.search(r"\b(?:largest|highest|smallest|lowest)\b", question):
+        if amount and re.search(r"\b(?:largest|highest|smallest|lowest|major)\b", question):
             direction = "ASC" if re.search(r"\b(?:smallest|lowest)\b", question) else "DESC"
             order = f"{quote_identifier(amount)} {direction} NULLS LAST, {order}"
 
@@ -164,8 +201,7 @@ def lookup_evidence(path: Path, question: str, identifiers=(), limit=8):
         evidence = []
         for row in rows[:limit]:
             evidence.extend(sql_evidence(path, table, keys, dict(row)))
-        if not calculation:
-            for row in rows[:limit]:
+            if not calculation:
                 for target, target_keys, record in linked_rows(connection, tables, table, row):
                     evidence.extend(sql_evidence(path, target, target_keys, dict(record)))
         return Lookup(tuple(dict.fromkeys(evidence))[:limit], calculation)
