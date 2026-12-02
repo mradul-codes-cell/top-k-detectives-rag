@@ -55,17 +55,17 @@ def structured_lookup(index, question, ranked):
         source = connection.execute("SELECT dataset_path FROM index_metadata").fetchone()
     if not source:
         return Lookup()
-    anchors = list(dict.fromkeys([
-        *identifiers(question),
-        *identifiers(" ".join(f"{row.title} {row.body}" for row in ranked[:6])),
-    ]))
+    anchors = identifiers(question)
+    if not re.search(r"\b(?:largest|highest|smallest|lowest)\b", question, re.IGNORECASE):
+        anchors += identifiers(" ".join(f"{row.title} {row.body}" for row in ranked[:6]))
     return lookup_evidence(Path(source[0]) / DATABASE_PATH, question, anchors, limit=6)
 
 
-def merge_evidence(ranked, structured, limit):
+def merge_evidence(ranked, structured, limit, structured_first=False):
     """Place related SQL rows beside the strongest search results."""
     selected, seen = [], set()
-    for row in [*ranked[:4], *structured[:4], *ranked[4:]]:
+    anchor_count = 0 if structured_first else 4
+    for row in [*ranked[:anchor_count], *structured[:4], *ranked[anchor_count:]]:
         key = (row.citation, row.body)
         if key not in seen:
             selected.append(row)
@@ -107,7 +107,8 @@ def main():
         semantic_hits = semantic_search(args.index, question) if args.hybrid else ()
         ranked = retrieve(args.index, question, args.limit, semantic_hits)
         lookup = structured_lookup(args.index, question, ranked)
-        evidence = merge_evidence(ranked, lookup.evidence, args.limit)
+        numeric_rank = bool(re.search(r"\b(?:largest|highest|smallest|lowest)\b", question, re.IGNORECASE))
+        evidence = merge_evidence(ranked, lookup.evidence, args.limit, numeric_rank)
         direct_answer = lookup.exact_answer or lookup.calculation
         if direct_answer:
             evidence = list(lookup.evidence)

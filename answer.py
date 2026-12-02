@@ -30,7 +30,25 @@ Write plain text with no citation labels. Evidence IDs will be rendered by the p
 """.strip()
 
 CITATION = re.compile(r"\[(?:SQL|DOC|EMAIL|SLACK|LOG):", flags=re.IGNORECASE)
-NUMBERS = re.compile(r"(?<![\w.])(?:\d[\d,]*)(?:\.\d+)?(?!\w)")
+NUMBERS = re.compile(r"(?<![\w.])[+−-]?\d[\d,]*(?:\.\d+)?(?!\w)")
+MONTHS = {
+    spelling: number
+    for number, name in enumerate(
+        "january february march april may june july august september october november december".split(), 1
+    )
+    for spelling in (name, name[:3])
+}
+MONTH_PATTERN = "|".join(MONTHS)
+DATES = re.compile(
+    rf"\b(?:(\d{{4}})-(\d{{2}})-(\d{{2}})(?=\b|T\d{{2}}:)"
+    rf"|({MONTH_PATTERN})\.?\s+(\d{{1,2}}),?\s+(\d{{4}})\b"
+    rf"|(\d{{1,2}})\s+({MONTH_PATTERN})\.?\s+(\d{{4}})\b)",
+    re.IGNORECASE,
+)
+CLOCKS = re.compile(
+    r"(?<!\w)T?([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?:Z|[+-]\d{2}:\d{2})?(?![\w:])",
+    re.IGNORECASE,
+)
 FILENAMES = re.compile(r"\b[\w.-]+\.(?:csv|json|zip|pdf|docx|tar\.gz|tgz|log)\b", re.IGNORECASE)
 
 
@@ -40,7 +58,25 @@ def normalized(text):
 
 def numeric_values(text):
     text = IDENTIFIERS.sub(lambda match: "" if RECORD_ID.fullmatch(match[0]) else match[0], text)
-    return {Decimal(match.rstrip(",").replace(",", "")) for match in NUMBERS.findall(text)}
+    text = CLOCKS.sub(" ", DATES.sub(" ", text))
+    return {Decimal(match.rstrip(",").replace(",", "").replace("−", "-")) for match in NUMBERS.findall(text)}
+
+
+def date_values(text):
+    for match in DATES.finditer(text):
+        if match[1]:
+            yield int(match[1]), int(match[2]), int(match[3])
+        elif match[4]:
+            yield int(match[6]), MONTHS[match[4].casefold()], int(match[5])
+        else:
+            yield int(match[9]), MONTHS[match[8].casefold()], int(match[7])
+
+
+def clock_times(text):
+    return {
+        (int(hour), int(minute), int(second) if second else None)
+        for hour, minute, second in CLOCKS.findall(DATES.sub(" ", text))
+    }
 
 
 def generate(question, evidence, model, base_url, *, api_key=None):
@@ -158,6 +194,15 @@ def verify_claim(claim, evidence):
     claimed_ids = set(filter(RECORD_ID.fullmatch, identifiers(text)))
     if not claimed_ids.issubset(identifiers(" ".join(records))):
         raise ValueError("A claimed record ID was absent from the cited records.")
+    if not set(date_values(text)).issubset(date_values(quoted_text)):
+        raise ValueError("A claimed date was absent from the cited quotes.")
+    quoted_times = clock_times(quoted_text)
+    if any(
+        not any(claim_time[:2] == quoted[:2] and (claim_time[2] is None or claim_time[2] == quoted[2])
+                for quoted in quoted_times)
+        for claim_time in clock_times(text)
+    ):
+        raise ValueError("A claimed time was absent from the cited quotes.")
     if not numeric_values(text).issubset(numeric_values(quoted_text)):
         raise ValueError("A claimed number was absent from the cited quotes.")
     if any(filename not in quoted_text for filename in FILENAMES.findall(text)):

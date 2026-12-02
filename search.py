@@ -19,6 +19,7 @@ IDENTIFIERS = re.compile(
     r"|\b[a-z0-9]+(?:[-_][a-z0-9]+){2,}\b"
 )
 RECORD_ID = re.compile(r"[A-Z]{2,12}(?:[-_][A-Z0-9]+)*[-_]\d{2,}$")
+RESOURCE = re.compile(r"\bs3://([a-z0-9.-]+)", re.IGNORECASE)
 STOP_WORDS = set(
     "a an and are as at be by caused did do does for from had has have how i in inside is it"
     " its me of on or the that their them these this to was were what when where which"
@@ -94,9 +95,10 @@ def neighbors(connection, item):
     # Keep contextual messages and log events separately citable.
     rows = connection.execute(
         f"SELECT {FIELDS} FROM evidence WHERE source = ? AND origin = ? AND parent = ? "
-        "AND position != ? AND (? != 'LOG' OR ? != ? OR abs(position - ?) <= 3) "
+        "AND (position != ? OR body != ?) "
+        "AND (? != 'LOG' OR ? != ? OR abs(position - ?) <= 3) "
         "ORDER BY abs(position - ?), rowid LIMIT 2",
-        (item.source, item.origin, item.parent, item.position,
+        (item.source, item.origin, item.parent, item.position, item.body,
          item.source, item.parent, item.origin, item.position, item.position),
     )
     return [Evidence(*row) for row in rows]
@@ -127,6 +129,11 @@ def retrieve(index, question, limit, semantic_hits=()):
         if "origin" not in columns:
             raise ValueError("This evidence index is out of date. Rebuild it with the index command.")
 
+        explicit = identifiers(question)
+        requested_records = [value for value in explicit if RECORD_ID.fullmatch(value)]
+        direct = [hit for anchor in requested_records for hit in exact_rows(connection, anchor)]
+        if requested_records and not direct:
+            return []
         for number, query in enumerate(queries):
             score(search_rows(connection, query, max(18, limit)), 2 if number == 0 else 1)
 
@@ -138,11 +145,21 @@ def retrieve(index, question, limit, semantic_hits=()):
         for source_hits in by_source.values():
             score(source_hits)
         score(semantic_hits, 2)
+        score(direct, 3)
 
         seeds = [hits[rowid] for rowid, _ in scores.most_common(5)]
-        pending = list(dict.fromkeys([*identifiers(question), *identifiers(" ".join(r.title + " " + r.body for r in seeds))]))
+        seed_texts = [f"{row.title} {row.body}" for row in seeds]
+        resources = list(dict.fromkeys(RESOURCE.findall(" ".join(seed_texts))))
+        strongest_sql = next((hits[rowid] for rowid, _ in scores.most_common() if hits[rowid].source == "SQL"), None)
+        focus = [*resources, *(requested_records or (identifiers(strongest_sql.citation) if strongest_sql else []))]
+        anchors = Counter(
+            anchor for text in seed_texts for anchor in identifiers(text)
+            if not anchor.startswith(("EM-", "SL-"))
+        )
+        pending = list(dict.fromkeys([*explicit, *focus, *(value for value, _ in anchors.most_common())]))
         searched = set()
         linked = []
+        resource_events = []
         for _ in range(2):
             next_rows = []
             for anchor in pending[:4]:
@@ -150,6 +167,8 @@ def retrieve(index, question, limit, semantic_hits=()):
                 rows = exact_rows(connection, anchor)
                 score(rows, 2)
                 next_rows.extend(row for _, row in rows[:3] if row not in seeds and row not in linked)
+                if anchor in resources:
+                    resource_events.extend(row for _, row in rows[:3] if row.source == "LOG")
             if not next_rows:
                 break
             linked.extend(next_rows)
@@ -163,6 +182,19 @@ def retrieve(index, question, limit, semantic_hits=()):
         ranked = [hits[rowid] for rowid, _ in scores.most_common()]
         for row in ranked[:max(1, limit // 4)]:
             add(row)
+        if resource_events and set(terms(question)).intersection({"bucket", "exposure", "storage", "acl", "object"}):
+            add(resource_events[0])
+        if limit >= 8 and focus:
+            exact_terms = {value.casefold() for value in focus}
+            matching_email = next((
+                row for row in ranked
+                if row.source == "EMAIL"
+                and exact_terms.intersection(value.casefold() for value in identifiers(f"{row.title} {row.body}"))
+            ), None)
+            if matching_email:
+                add(matching_email)
+                for related in neighbors(connection, matching_email)[:1]:
+                    add(related)
         if limit >= 8:
             for source in ("EMAIL", "DOC", "SLACK", "SQL", "LOG"):
                 candidates = [row for row in ranked if row.source == source]

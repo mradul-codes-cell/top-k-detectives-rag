@@ -8,6 +8,32 @@ from test_ingest_sql import make_dataset
 
 
 class SearchTests(unittest.TestCase):
+    def test_context_can_recover_another_excerpt_of_the_same_email(self):
+        import json
+        import sqlite3
+        from contextlib import closing
+        from search import FIELDS, neighbors
+        from ingest import Evidence
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dataset, index = root / "dataset", root / "index.sqlite3"
+            make_dataset(dataset)
+            email_path = dataset / "emails/emails.json"
+            mail = json.loads(email_path.read_text())
+            mail["emails"][0].update(thread_id="fixture-thread", body="Summary of the issue. " * 120)
+            email_path.write_text(json.dumps(mail))
+            build_index(dataset, index)
+            with closing(sqlite3.connect(index)) as db:
+                row = db.execute(
+                    f"SELECT {FIELDS} FROM evidence WHERE citation = ? ORDER BY rowid DESC LIMIT 1",
+                    ("[EMAIL: EM-0100]",),
+                ).fetchone()
+                adjacent = neighbors(db, Evidence(*row))
+            self.assertTrue(adjacent)
+            self.assertEqual(adjacent[0].citation, "[EMAIL: EM-0100]")
+            self.assertNotEqual(adjacent[0].body, Evidence(*row).body)
+
     def test_cross_source_retrieval_and_thread_context(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -49,6 +75,40 @@ class SearchTests(unittest.TestCase):
 
 
 class AnswerTests(unittest.TestCase):
+    def test_iso_timestamp_citation_supports_a_natural_language_date(self):
+        from answer import format_answer
+        from ingest import Evidence
+
+        evidence = [
+            Evidence("SQL", "[SQL: payouts:PAY-014]", "payouts", "paid_at: 2026-10-05T10:00:00Z"),
+        ]
+        support = [{"id": 1, "quote": "paid_at: 2026-10-05T10:00:00Z"}]
+        result = format_answer({"claims": [
+            {"text": "It was paid on October 5, 2026 at 10:00 UTC.", "support": support},
+            {"text": "It was paid on October 10, 2026.", "support": support},
+            {"text": "It was paid at 05:00 UTC on October 5, 2026.", "support": support},
+        ], "missing": []}, evidence)
+        self.assertIn("October 5, 2026 at 10:00 UTC. [SQL: payouts:PAY-014]", result)
+        self.assertIn("Withheld 2 claims", result)
+        self.assertNotIn("October 10", result)
+        self.assertNotIn("05:00 UTC", result)
+
+    def test_amount_validation_preserves_the_sign(self):
+        from answer import format_answer
+        from ingest import Evidence
+
+        evidence = [
+            Evidence("SQL", "[SQL: payouts:PAY-014]", "payouts", "net_inr: -80000.0"),
+        ]
+        support = [{"id": 1, "quote": "net_inr: -80000.0"}]
+        result = format_answer({"claims": [
+            {"text": "The net amount was INR −80,000.", "support": support},
+            {"text": "The net amount was INR 80,000.", "support": support},
+        ], "missing": []}, evidence)
+        self.assertIn("INR −80,000. [SQL: payouts:PAY-014]", result)
+        self.assertIn("Withheld 1 claim", result)
+        self.assertNotIn("INR 80,000", result)
+
     def test_request_and_partial_answer_with_invalid_numbers_and_quotes(self):
         import io
         import json

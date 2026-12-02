@@ -11,10 +11,14 @@ from ingest import Evidence, quote_identifier, sql_evidence
 AMOUNT_COLUMNS = ("net_inr", "amount_inr", "amount", "total_amount", "payout_amount", "net_amount")
 DATE_COLUMNS = ("paid_at", "payout_date", "transaction_date", "created_at", "detected_at", "date", "timestamp")
 TABLE_TERMS = {
-    "payout": ("payout", "settlement", "disbursement"),
-    "creator": ("creator", "streamer", "partner"),
-    "employee": ("employee", "staff"),
-    "transaction": ("transaction", "payment"),
+    "payout": ("payout", "settlement", "disbursement", "pay"),
+    "creator": ("creator", "streamer", "partner", "cr"),
+    "employee": ("employee", "staff", "emp"),
+    "transaction": ("transaction", "payment", "txn"),
+    "incident": ("incident", "inc"),
+    "project": ("project", "prj"),
+    "agency": ("agency", "ag"),
+    "strike": ("strike", "dmca"),
 }
 
 
@@ -55,6 +59,8 @@ def choose_table(tables, question):
                 {"paid", "amount", "approved", "settlement", "largest", "total"}
             ):
                 score += 1
+            if "payout" in tokens and "creator" in words and "settlement" in words:
+                score += 2
             matches.append((score, table))
     matches.sort(reverse=True)
     if matches and (len(matches) == 1 or matches[0][0] > matches[1][0]):
@@ -176,6 +182,9 @@ def lookup_evidence(path: Path, question: str, identifiers=(), limit=8):
                 for column in id_columns
             ) + ")")
             params.extend(ids * len(id_columns))
+        if table.casefold() == "payouts" and "status" in columns and re.search(r"\bpaid payouts?\b", question):
+            filters.append("status COLLATE NOCASE = ?")
+            params.append("paid")
         if not (filters or requested_aggregate or (amount and re.search(r"\b(?:largest|highest|smallest|lowest)\b", question))):
             return Lookup()
 
