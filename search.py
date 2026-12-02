@@ -1,18 +1,24 @@
 """Keyword retrieval, exact identifier follow-ups, and source context."""
 
+import heapq
+import json
+import math
 import re
 import sqlite3
+from array import array
 from collections import Counter
 from contextlib import closing
+from urllib.request import Request, urlopen
 
 from ingest import SOURCE_TYPES, Evidence
 
 WORDS = re.compile(r"[^\W_]+", re.UNICODE)
 IDENTIFIERS = re.compile(
     r"\b[A-Z]{2,12}(?:[-_][A-Z0-9]+)*[-_]\d{2,}\b"
-    r"|\b[a-z0-9]+(?:[-_][a-z0-9]+){2,}\b"
     r"|\b[\w.-]+\.(?:csv|json|zip|pdf|docx|tar\.gz|tgz|log)\b"
+    r"|\b[a-z0-9]+(?:[-_][a-z0-9]+){2,}\b"
 )
+RECORD_ID = re.compile(r"[A-Z]{2,12}(?:[-_][A-Z0-9]+)*[-_]\d{2,}$")
 STOP_WORDS = set(
     "a an and are as at be by caused did do does for from had has have how i in inside is it"
     " its me of on or the that their them these this to was were what when where which"
@@ -61,7 +67,7 @@ def query_parts(question):
 
 def identifiers(text):
     values = list(dict.fromkeys(IDENTIFIERS.findall(text)))
-    return sorted(values, key=lambda value: (-bool(re.search(r"\d", value)), -len(value)))
+    return sorted(values, key=lambda value: (not bool(RECORD_ID.fullmatch(value)), len(value)))
 
 
 def search_rows(connection, query, limit, source=None):
@@ -147,9 +153,6 @@ def retrieve(index, question, limit, semantic_hits=()):
             if not next_rows:
                 break
             linked.extend(next_rows)
-            for row in next_rows:
-                if row.source in {"DOC", "EMAIL", "SLACK"}:
-                    by_source[row.source].append((-1, row))
             pending = [
                 value for value in identifiers(" ".join(row.title + " " + row.body for row in next_rows))
                 if value.casefold() not in searched
@@ -171,3 +174,80 @@ def retrieve(index, question, limit, semantic_hits=()):
         for row in ranked:
             add(row)
     return selected
+
+
+EMBED_URL = "http://127.0.0.1:11434/api/embed"
+
+
+def embed_texts(model, texts):
+    request = Request(
+        EMBED_URL,
+        data=json.dumps({"model": model, "input": texts}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urlopen(request, timeout=120) as response:
+        vectors = json.load(response).get("embeddings")
+    if not isinstance(vectors, list) or len(vectors) != len(texts):
+        raise ValueError("The embedding endpoint returned the wrong number of vectors.")
+    normalized = []
+    for vector in vectors:
+        if not isinstance(vector, list) or not vector or any(
+            type(value) not in (int, float) or not math.isfinite(value) for value in vector
+        ):
+            raise ValueError("The embedding endpoint returned an invalid vector.")
+        magnitude = math.hypot(*vector)
+        if not magnitude:
+            raise ValueError("The embedding endpoint returned a zero-length vector.")
+        normalized.append(array("f", (value / magnitude for value in vector)))
+    if len({len(vector) for vector in normalized}) > 1:
+        raise ValueError("The embedding endpoint returned inconsistent dimensions.")
+    return normalized
+
+
+def build_embeddings(index, model):
+    if not index.is_file():
+        raise ValueError("Run the index command before building embeddings.")
+    with closing(sqlite3.connect(f"{index.resolve().as_uri()}?mode=rw", uri=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS semantic_vectors (evidence_id INTEGER PRIMARY KEY, vector BLOB)")
+        db.execute("CREATE TABLE IF NOT EXISTS semantic_model (name TEXT NOT NULL, dimensions INTEGER NOT NULL)")
+        db.execute("DELETE FROM semantic_vectors")
+        db.execute("DELETE FROM semantic_model")
+        rows = db.execute("SELECT rowid, title, body FROM evidence WHERE source IN ('DOC', 'EMAIL', 'SLACK') ORDER BY rowid")
+        count, dimension = 0, None
+        while batch := rows.fetchmany(32):
+            vectors = embed_texts(model, [f"{title}\n{body}" for _, title, body in batch])
+            if dimension is None:
+                dimension = len(vectors[0])
+            if any(len(vector) != dimension for vector in vectors):
+                raise ValueError("Embedding dimensions changed while indexing.")
+            db.executemany(
+                "INSERT INTO semantic_vectors VALUES (?, ?)",
+                ((row[0], vector.tobytes()) for row, vector in zip(batch, vectors)),
+            )
+            count += len(batch)
+        if not count:
+            raise ValueError("No documents, emails, or Slack messages are available to embed.")
+        db.execute("INSERT INTO semantic_model VALUES (?, ?)", (model, dimension))
+    return count
+
+
+def semantic_search(index, question, limit=20):
+    if not index.is_file():
+        raise ValueError("Run the index command before using hybrid search.")
+    with closing(sqlite3.connect(f"{index.resolve().as_uri()}?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'semantic_model'").fetchone():
+            raise ValueError("Run the embed command before using --hybrid.")
+        model, dimensions = db.execute("SELECT name, dimensions FROM semantic_model").fetchone()
+        (query,) = embed_texts(model, [question])
+        if len(query) != dimensions:
+            raise ValueError("The embedding model dimensions changed. Rebuild embeddings.")
+        scores = (
+            (sum(a * b for a, b in zip(query, array("f", blob))), rowid)
+            for rowid, blob in db.execute("SELECT evidence_id, vector FROM semantic_vectors")
+        )
+        best = heapq.nlargest(limit, scores)
+        return [
+            (rowid, Evidence(*db.execute(f"SELECT {FIELDS} FROM evidence WHERE rowid = ?", (rowid,)).fetchone()))
+            for _, rowid in best
+        ]

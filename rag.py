@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 from zipfile import BadZipFile
 
 from ingest import build_index
-from search import retrieve
+from search import build_embeddings, retrieve, semantic_search
 
 SYSTEM_PROMPT = """
 You answer investigation questions about MWI. The user input contains a question and a
@@ -94,11 +94,14 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     index_command = commands.add_parser("index", help="Build the evidence index")
     index_command.add_argument("dataset", type=Path)
+    embed = commands.add_parser("embed", help="Build optional local Ollama embeddings")
+    embed.add_argument("--model", default="embeddinggemma")
     ask = commands.add_parser("ask", help="Retrieve evidence and generate a cited answer")
     ask.add_argument("question")
     ask.add_argument("--evidence", action="store_true", help="Print evidence without calling a model")
     ask.add_argument("--limit", type=int, choices=range(1, 31), default=14, metavar="1-30")
     ask.add_argument("--model", default=os.getenv("RAG_MODEL"))
+    ask.add_argument("--hybrid", action="store_true", help="Combine text search with local embeddings")
 
     args = parser.parse_args()
     try:
@@ -106,11 +109,15 @@ def main():
             counts = build_index(args.dataset, args.index)
             print("Indexed " + ", ".join(f"{source} {count:,}" for source, count in sorted(counts.items())))
             return 0
+        if args.command == "embed":
+            print(f"Embedded {build_embeddings(args.index, args.model):,} evidence chunks.")
+            return 0
 
         question = args.question.strip()
         if not question:
             raise ValueError("Enter a question.")
-        evidence = retrieve(args.index, question, args.limit)
+        semantic_hits = semantic_search(args.index, question) if args.hybrid else ()
+        evidence = retrieve(args.index, question, args.limit, semantic_hits)
         if not evidence:
             print("No matching evidence found.")
         elif args.evidence:
