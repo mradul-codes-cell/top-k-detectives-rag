@@ -30,7 +30,9 @@ class Evidence(NamedTuple):
 
 SOURCE_TYPES = ("SQL", "DOC", "EMAIL", "SLACK", "LOG")
 DATABASE_PATH = Path("database/mwi_enterprise.db")
-TIMESTAMP_FIELDS = ("timestamp", "ts", "sent_at", "created_at", "paid_at", "event_time", "date")
+TIMESTAMP_FIELDS = (
+    "timestamp_utc", "timestamp", "ts", "sent_at", "created_at", "paid_at", "event_time", "date",
+)
 STATUS_FIELDS = ("status", "state", "approval_status", "result", "action")
 
 

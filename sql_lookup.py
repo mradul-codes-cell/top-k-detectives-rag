@@ -8,8 +8,8 @@ from pathlib import Path
 
 from ingest import Evidence, quote_identifier, sql_evidence
 
-AMOUNT_COLUMNS = ("amount_inr", "amount", "total_amount", "payout_amount", "net_amount")
-DATE_COLUMNS = ("paid_at", "payout_date", "transaction_date", "created_at", "date", "timestamp")
+AMOUNT_COLUMNS = ("net_inr", "amount_inr", "amount", "total_amount", "payout_amount", "net_amount")
+DATE_COLUMNS = ("paid_at", "payout_date", "transaction_date", "created_at", "detected_at", "date", "timestamp")
 TABLE_TERMS = {
     "payout": ("payout", "settlement", "disbursement"),
     "creator": ("creator", "streamer", "partner"),
@@ -58,7 +58,9 @@ def choose_table(tables, question):
 
 
 def period(connection, table, date_column, question):
-    quarter = re.search(r"\b(?:q\s*([1-4])|(?:first|second|third|fourth) quarter)\b", question)
+    quarter = re.search(
+        r"\b(?:in|during)\s+(q\s*([1-4])|(?:first|second|third|fourth) quarter)\b", question
+    )
     if not quarter:
         return None
     year = re.search(r"\b20\d{2}\b", question)
@@ -74,14 +76,15 @@ def period(connection, table, date_column, question):
             return None
         year = int(bounds[0])
     ordinal = {"first": 1, "second": 2, "third": 3, "fourth": 4}
-    number = int(quarter[1]) if quarter[1] else ordinal[quarter[0].split()[0]]
+    number = int(quarter[2]) if quarter[2] else ordinal[quarter[1].split()[0]]
     month = 3 * number - 2
     return f"{year}-{month:02}-01", f"{year + (number == 4)}-{(month + 2) % 12 + 1:02}-01"
 
 
 def linked_rows(connection, tables, table, row):
     foreign_keys = connection.execute(
-        'SELECT "table", "from", "to" FROM pragma_foreign_key_list(?) WHERE seq = 0', (table,)
+        'SELECT "table", "from", "to" FROM pragma_foreign_key_list(?) '
+        'GROUP BY id HAVING count(*) = 1', (table,)
     )
     for target, source_column, target_column in foreign_keys:
         keys = primary_key(tables.get(target, []))
@@ -110,7 +113,8 @@ def lookup_evidence(path: Path, question: str, identifiers=(), limit=8):
         amount = next((column for column in AMOUNT_COLUMNS if column in columns), None)
         date = next((column for column in DATE_COLUMNS if column in columns), None)
         dates = period(connection, table, date, question) if date else None
-        if re.search(r"\b(?:q\s*[1-4]|(?:first|second|third|fourth) quarter)\b", question) and not dates:
+        quarter_word = r"(?:q\s*[1-4]|(?:first|second|third|fourth) quarter)"
+        if re.search(r"\b(?:in|during)\s+" + quarter_word + r"\b", question) and not dates:
             return Lookup()
 
         filters, params = [], []
@@ -121,7 +125,7 @@ def lookup_evidence(path: Path, question: str, identifiers=(), limit=8):
 
         # Aggregates are emitted only for explicit whole-table payout questions
         # with a recognized period and small enough scope to cite every row.
-        scope = r"(?:\s+(?:in|for|during)\s+q\s*[1-4](?:\s+20\d{2})?)?"
+        scope = r"(?:\s+(?:in|during)\s+q\s*[1-4](?:\s+20\d{2})?)?"
         count = re.fullmatch(r"\s*how many payouts(?: were there)?" + scope + r"[?.\s]*", question)
         total = re.fullmatch(r"\s*(?:what (?:is|was) the )?total payout amount" + scope + r"[?.\s]*", question)
         requested_aggregate = table.casefold() == "payouts" and bool(count or (total and amount))

@@ -7,34 +7,13 @@ import re
 import sqlite3
 import subprocess
 import sys
-from collections import Counter
-from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile
 
-from ingest import SOURCE_TYPES, Evidence, build_index
-WORDS = re.compile(r"[^\W_]+", re.UNICODE)
-IDENTIFIERS = re.compile(
-    r"\b[A-Z]{2,12}[-_]\d{2,}\b|\b[a-z0-9]+(?:[-_][a-z0-9]+){2,}\b"
-    r"|\b[\w.-]+\.(?:csv|json|zip|pdf|docx)\b"
-)
-STOP_WORDS = set(
-    "a an and are as at be by did do does for from had has have how i in inside is it"
-    " its me of on or the that their them these this to was were what when where which"
-    " who why will with would".split()
-)
-SYNONYMS = {
-    "onboarding": ("checklist", "KYC", "verification"),
-    "payout": ("payouts", "disbursement", "payment", "settlement"),
-    "approved": ("approval", "authorized", "signoff"),
-    "failed": ("incomplete", "missing", "pending", "waiver"),
-    "exposure": ("exposed", "public", "incident", "ACL"),
-    "pii": ("personal data", "personally identifiable information"),
-    "standard": ("policy", "configuration", "controls"),
-    "q3": ("third quarter",),
-}
+from ingest import build_index
+from search import retrieve
 
 SYSTEM_PROMPT = """
 You answer investigation questions about MWI. The user input contains a question and a
@@ -49,94 +28,6 @@ statement in plain text) and "sources" (a nonempty list of integer evidence IDs 
 directly support it). "missing" is a list of strings describing unconfirmed parts.
 Never write citation labels inside the claim text. Use the evidence IDs instead.
 """.strip()
-
-
-def terms(text):
-    return dict.fromkeys(word for word in WORDS.findall(text.lower()) if word not in STOP_WORDS)
-
-
-def phrase(text):
-    return '"' + " ".join(WORDS.findall(text)) + '"'
-
-
-def query_parts(question):
-    primary = list(terms(question))
-    if not primary:
-        return []
-
-    queries = [" OR ".join(map(phrase, primary))]
-    for part in re.split(r"[?;]|\band\b", question, flags=re.IGNORECASE):
-        words = list(terms(part))
-        if len(words) >= 2:
-            queries.append(" OR ".join(map(phrase, words)))
-
-    for word in primary:
-        aliases = SYNONYMS.get(word, ())
-        if aliases:
-            queries.append(" OR ".join(map(phrase, [word, *aliases])))
-    return list(dict.fromkeys(queries))
-
-
-def search_rows(connection, query, limit, source=None):
-    sql = (
-        "SELECT rowid, source, citation, title, body FROM evidence "
-        "WHERE evidence MATCH ? AND (? IS NULL OR source = ?) "
-        "ORDER BY bm25(evidence, 0, 0.25, 1.5, 1), rowid LIMIT ?"
-    )
-    return connection.execute(sql, (query, source, source, limit)).fetchall()
-
-
-def retrieve(index, question, limit):
-    if not index.is_file():
-        raise ValueError(f"Index not found at {index}. Run the index command first.")
-    queries = query_parts(question)
-    if not queries:
-        return []
-
-    hits = {}
-    scores = Counter()
-    with closing(sqlite3.connect(f"{index.resolve().as_uri()}?mode=ro", uri=True)) as connection:
-        for query_number, query in enumerate(queries):
-            weight = 2 if query_number == 0 else 1
-            for rank, (row_id, *fields) in enumerate(search_rows(connection, query, max(20, limit)), 1):
-                hits[row_id] = Evidence(*fields)
-                scores[row_id] += weight / (15 + rank)
-
-        ranked = [hits[row_id] for row_id, _ in scores.most_common()]
-        selected = []
-        per_citation = Counter()
-
-        def add(row):
-            if len(selected) < limit and row not in selected and per_citation[row.citation] < 2:
-                selected.append(row)
-                per_citation[row.citation] += 1
-
-        for row in ranked[:max(1, limit // 3)]:
-            add(row)
-
-        identifiers = Counter(
-            identifier
-            for row in selected
-            for identifier in set(IDENTIFIERS.findall(row.body))
-        )
-        # Search across source types for recurring IDs and filenames found in the first pass.
-        for identifier, _ in sorted(identifiers.items(), key=lambda item: (-item[1], item[0]))[:4]:
-            for _, *fields in search_rows(connection, phrase(identifier), 4):
-                row = Evidence(*fields)
-                if len(selected) < max(1, limit // 2):
-                    add(row)
-
-        search = " OR ".join(f"({query})" for query in queries)
-        for source in SOURCE_TYPES:
-            if any(row.source == source for row in selected):
-                continue
-            matches = search_rows(connection, search, 1, source)
-            if matches:
-                add(Evidence(*matches[0][1:]))
-
-        for row in ranked:
-            add(row)
-    return selected
 
 
 def generate(question, evidence, model, base_url):
